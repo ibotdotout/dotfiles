@@ -42,3 +42,5 @@
 [includeIf "gitdir:~/develop/clients/"]
     path = ~/.gitconfig_work
 # export GIT_SSH_COMMAND="ssh -i ~/.ssh/ed25519 -F /dev/null"
+[alias]
+	wt-merge = "!f() { \\\n  BRANCH=\"$1\"; \\\n  MSG=\"${2:-feat: merge $BRANCH}\"; \\\n  WT_PATH=$(git worktree list --porcelain | awk -v b=\"refs/heads/$BRANCH\" \"/^worktree /{p=\\$2} \\$0==\\\"branch \\\"b{print p}\"); \\\n  git checkout main && git merge --squash \"$BRANCH\" && git commit -m \"$MSG\" && \\\n  [ -n \"$WT_PATH\" ] && herdr worktree remove --path \"$WT_PATH\"; \\\n  git branch -D \"$BRANCH\"; \\\n}; f"
