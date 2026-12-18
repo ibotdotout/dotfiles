@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # ollama.sh — Ollama on the Ryzen 5 8500G / Radeon 740M, in one idempotent script.
 #
-#   1) Setup / repair : install ollama + ollama-rocm, apply full tuning (9 env vars),
-#                       pull model, restart and verify the GPU backend
+#   1) Setup / repair : install ollama + ollama-rocm, apply full tuning (9 env vars +
+#                       GTT kernel param for 24.5 GiB iGPU VRAM), pull model, restart
+#                       and verify the GPU backend
 #   2) Benchmark      : timed generation, prints tokens/s
-#   3) Status         : service, packages, override, models, active backend
+#   3) Status         : service, packages, override, models, active backend,
+#                       post-boot GTT verification (pages_limit, dmesg, gttsize)
 #
 # Safe to run any option any number of times.
 # Usage: ollama.sh [-y] [1-3]     (-y skips all confirmation prompts)
@@ -14,6 +16,9 @@ set -euo pipefail
 OVERRIDE=/etc/systemd/system/ollama.service.d/override.conf
 API=http://127.0.0.1:11434
 PULL_MODEL=qwen3.5:35b-a3b
+# iGPU VRAM boost — extend GTT so the Radeon 740M can use ~24.5 GiB of system RAM
+GTT_PARAM_NAME=amd-gpu-memory
+GTT_PAGES_LIMIT=6411701   # GTT 24.46 GiB (= 25045M), OS keeps 6 GiB
 
 ASSUME_YES=false
 if [[ "${1:-}" == "-y" ]]; then ASSUME_YES=true; shift; fi
@@ -97,6 +102,17 @@ do_setup() {
     # CPU-mode threads (only affects CPU runs)
     add_env OLLAMA_NUM_THREAD 6
 
+    # iGPU VRAM boost — kernel cmdline (takes effect next boot)
+    local NEED_REBOOT=false
+    if [[ $(omarchy-boot-cmdline get "$GTT_PARAM_NAME" 2>/dev/null || true) == "ttm.pages_limit=$GTT_PAGES_LIMIT" ]]; then
+        ok "kernel param $GTT_PARAM_NAME=ttm.pages_limit=$GTT_PAGES_LIMIT already set"
+    else
+        info "setting kernel param $GTT_PARAM_NAME=ttm.pages_limit=$GTT_PAGES_LIMIT…"
+        sudo omarchy-boot-cmdline set "$GTT_PARAM_NAME" "ttm.pages_limit=$GTT_PAGES_LIMIT"
+        sudo omarchy-boot-rebuild
+        NEED_REBOOT=true
+    fi
+
     if ollama list 2>/dev/null | grep -q "$PULL_MODEL"; then
         ok "$PULL_MODEL already pulled"
     else
@@ -139,6 +155,15 @@ do_setup() {
     ollama list
     echo
     ok "Setup done. Chat with:  ollama run $PULL_MODEL"
+
+    if $NEED_REBOOT; then
+        ask "reboot now to activate the enlarged GTT? [y/N] "
+        if [[ $REPLY =~ ^[Yy]$ ]]; then
+            sudo reboot
+        else
+            warn "GTT stays small until you reboot — verify afterwards with:  ollama.sh 3"
+        fi
+    fi
 }
 
 # ---- 2. benchmark ------------------------------------------------------------------
@@ -182,6 +207,34 @@ do_status() {
     ollama list 2>/dev/null | sed 's/^/  /' || warn "ollama list failed"
     echo "${b}── loaded ──────────────────────────────${n}"
     ollama ps 2>/dev/null | sed 's/^/  /' || true
+    echo "${b}── kernel (GTT / iGPU VRAM) ─────────────${n}"
+    local PARAM LIVE GTTLINE GTTSIZE
+    PARAM=$(omarchy-boot-cmdline get "$GTT_PARAM_NAME" 2>/dev/null || true)
+    if [[ -n $PARAM ]]; then
+        ok "boot param: $GTT_PARAM_NAME=\"$PARAM\""
+    else
+        warn "boot param $GTT_PARAM_NAME not set — iGPU limited to default GTT"
+    fi
+    LIVE=$(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || true)
+    if [[ $LIVE == "$GTT_PAGES_LIMIT" ]]; then
+        ok "pages_limit=$LIVE (24.46 GiB GTT active; was 5887413)"
+    else
+        warn "pages_limit=${LIVE:-unknown} — expected $GTT_PAGES_LIMIT${PARAM:+; reboot to apply}"
+    fi
+    GTTLINE=$( (sudo dmesg 2>/dev/null || true) | grep "GTT memory ready" | tail -1 || true)
+    if [[ -n $GTTLINE ]]; then
+        ok "$GTTLINE"
+    else
+        warn "no \"GTT memory ready\" in dmesg — expected 25045M (was 22997M)"
+    fi
+    GTTSIZE=$(sudo cat /sys/module/amdgpu/parameters/gttsize 2>/dev/null || true)
+    if [[ $GTTSIZE == -1 ]]; then
+        ok "gttsize=$GTTSIZE (auto — correct, not a failure)"
+    elif [[ -n $GTTSIZE ]]; then
+        warn "gttsize=$GTTSIZE — manually pinned, overrides pages_limit"
+    else
+        warn "could not read gttsize"
+    fi
     echo "${b}── backend ─────────────────────────────${n}"
     sudo journalctl -u ollama -n 200 --no-pager 2>/dev/null | grep 'inference compute' | tail -1 | sed 's/^/  /' || true
 }
